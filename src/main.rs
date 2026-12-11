@@ -28,11 +28,11 @@ fn usage() {
         "Usage: rtokenization -p <policy.json> -i <input> [options]
 
 Options:
-  -p, --policy <file>      Policy JSON file (must contain key_value field)
+  -p, --policy <file>      Policy JSON file (alias --policy-file; must contain key_value)
       --policy-name <name> Policy name (required if file contains multiple policies)
   -i, --input <file>       Input file (one value per line, ISO-8859-1)
   -o, --output <file>      Output file
-  -m, --mode <op>          TOKENIZE, DETOKENIZE or ROUNDTRIP (default ROUNDTRIP)
+  -m, --mode <op>          TOKENIZE, DETOKENIZE or ROUNDTRIP (alias --operation; default ROUNDTRIP)
   -c, --console            Write results to the console
   -n, --null               Discard output (benchmark mode, default)
   -b, --buffer <size>      Accepted for compatibility (e.g. 10M); ignored
@@ -66,11 +66,11 @@ fn main() {
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().unwrap_or_else(|| fail(&format!("{arg} needs a value")));
         match arg.as_str() {
-            "-p" | "--policy" | "-policy" => policy_file = Some(value()),
+            "-p" | "--policy" | "--policy-file" | "-policy" => policy_file = Some(value()),
             "--policy-name" | "-policy-name" => policy_name = Some(value()),
             "-i" | "--input" | "-input" => input_file = Some(value()),
             "-o" | "--output" | "-output" => output = Output::File(value()),
-            "-m" | "--mode" | "-mode" => mode = value(),
+            "-m" | "--mode" | "--operation" | "-mode" => mode = value(),
             "-b" | "--buffer" | "-buffer" => {
                 value();
             }

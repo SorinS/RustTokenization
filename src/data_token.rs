@@ -1,5 +1,5 @@
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::digest::generic_array::GenericArray;
+use sha2::{Digest, Sha256};
 
 use crate::{Error, Tokenizer};
 
@@ -54,7 +54,20 @@ const COMPRESSION: [u8; 256] = {
 pub struct DataTokenProcessor {
     char_to_index: [u8; 256],
     alphabet: Vec<u8>,
-    round_keys: [[u8; 32]; ROUNDS],
+    // HMAC-SHA-512 with each round key, after its key block: the SHA-512
+    // state once the ipad (inner) and opad (outer) block is compressed.
+    // Computed once, so a round costs two compressions instead of four.
+    inner: [[u64; 8]; ROUNDS],
+    outer: [[u64; 8]; ROUNDS],
+}
+
+const SHA512_IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+];
+
+fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
+    sha2::compress512(state, std::slice::from_ref(GenericArray::from_slice(block)));
 }
 
 impl DataTokenProcessor {
@@ -77,7 +90,48 @@ impl DataTokenProcessor {
             round_keys[i] = Sha256::digest(round_keys[i - 1]).into();
         }
 
-        Self { char_to_index, alphabet: alphabet.to_vec(), round_keys }
+        let mut inner = [SHA512_IV; ROUNDS];
+        let mut outer = [SHA512_IV; ROUNDS];
+        for r in 0..ROUNDS {
+            let mut ipad = [0x36u8; 128];
+            let mut opad = [0x5cu8; 128];
+            for (i, &b) in round_keys[r].iter().enumerate() {
+                ipad[i] ^= b;
+                opad[i] ^= b;
+            }
+            compress(&mut inner[r], &ipad);
+            compress(&mut outer[r], &opad);
+        }
+
+        Self { char_to_index, alphabet: alphabet.to_vec(), inner, outer }
+    }
+
+    /// HMAC-SHA-512(round key r, right || metadata) from the precomputed key
+    /// states: the message (at most 72 bytes) and its padding fit one block,
+    /// and so does the inner digest with its padding.
+    fn round_hmac(&self, r: usize, right: &[u8], metadata: &[u8; 8]) -> [u8; 64] {
+        let mut block = [0u8; 128];
+        block[..right.len()].copy_from_slice(right);
+        block[right.len()..right.len() + 8].copy_from_slice(metadata);
+        block[right.len() + 8] = 0x80;
+        block[120..].copy_from_slice(&(((128 + right.len() + 8) * 8) as u64).to_be_bytes());
+        let mut st = self.inner[r];
+        compress(&mut st, &block);
+
+        let mut block = [0u8; 128];
+        for (i, w) in st.iter().enumerate() {
+            block[8 * i..8 * i + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        block[64] = 0x80;
+        block[120..].copy_from_slice(&(((128 + 64) * 8) as u64).to_be_bytes());
+        let mut h = self.outer[r];
+        compress(&mut h, &block);
+
+        let mut out = [0u8; 64];
+        for (i, w) in h.iter().enumerate() {
+            out[8 * i..8 * i + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        out
     }
 
     fn process(&self, data: &[u8], tokenize: bool) -> Vec<u8> {
@@ -99,41 +153,41 @@ impl DataTokenProcessor {
 
     fn transform(&self, block: &[u8], total_blocks: u32, msg_block: u32, tokenize: bool, out: &mut Vec<u8>) {
         let size = self.alphabet.len() as u16;
-        let encoded: Vec<u8> = block.iter().map(|&c| self.char_to_index[c as usize]).collect();
-        let half = encoded.len().div_ceil(2);
-        let mut left = encoded[..half].to_vec();
-        let mut right = encoded[half..].to_vec();
+        // A block is at most 128 symbols, so each half fits in 64 bytes (and in the hash).
+        let half = block.len().div_ceil(2);
+        let (mut a, mut b, mut n) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        for (i, &c) in block.iter().enumerate() {
+            if i < half { a[i] = self.char_to_index[c as usize]; } else { b[i - half] = self.char_to_index[c as usize]; }
+        }
+        let (mut left, mut right, mut new_data) = (&mut a, &mut b, &mut n);
+        let (mut left_len, mut right_len) = (half, block.len() - half);
 
         let mut metadata = [0u8; 8];
         metadata[..4].copy_from_slice(&total_blocks.to_be_bytes());
         metadata[4..].copy_from_slice(&msg_block.to_be_bytes());
 
         for round in 0..ROUNDS {
-            let key = if tokenize { &self.round_keys[round] } else { &self.round_keys[ROUNDS - 1 - round] };
-            let mut mac = <Hmac<Sha512>>::new_from_slice(key).expect("HMAC accepts any key length");
-            mac.update(&right);
-            mac.update(&metadata);
-            let hash = mac.finalize().into_bytes();
+            let r = if tokenize { round } else { ROUNDS - 1 - round };
+            let hash = self.round_hmac(r, &right[..right_len], &metadata);
 
-            // A block is at most 128 symbols, so each half fits in the 64-byte hash.
-            let new_data: Vec<u8> = left
-                .iter()
-                .zip(hash.iter())
-                .map(|(&l, &h)| {
-                    let hv = COMPRESSION[h as usize] as u16 % size;
-                    let l = l as u16;
-                    (if tokenize { (l + hv) % size } else { (l + size - hv) % size }) as u8
-                })
-                .collect();
+            for i in 0..left_len {
+                let hv = COMPRESSION[hash[i] as usize] as u16 % size;
+                let l = left[i] as u16;
+                let v = if tokenize { l + hv } else { l + size - hv };
+                new_data[i] = (if v >= size { v - size } else { v }) as u8;
+            }
 
             if round == ROUNDS - 1 {
-                left = new_data;
+                std::mem::swap(&mut left, &mut new_data);
             } else {
-                left = std::mem::replace(&mut right, new_data);
+                // left <- right, right <- new_data, and the old left is the next scratch
+                std::mem::swap(&mut left, &mut right);
+                std::mem::swap(&mut right, &mut new_data);
+                std::mem::swap(&mut left_len, &mut right_len);
             }
         }
 
-        out.extend(left.iter().chain(right.iter()).map(|&v| self.alphabet[v as usize]));
+        out.extend(left[..left_len].iter().chain(right[..right_len].iter()).map(|&v| self.alphabet[v as usize]));
     }
 }
 
